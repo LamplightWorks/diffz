@@ -45,6 +45,8 @@ pub const Diff = struct {
     }
 };
 
+io: std.Io,
+
 /// Duration to map a diff before falling back to a non-minimal diff. Use `std.Io.Duration.max` for disable timeouts.
 diff_timeout: std.Io.Duration = .fromSeconds(1),
 /// Cost of an empty edit operation in terms of edit characters.
@@ -90,8 +92,8 @@ pub fn diff(
     check_lines: bool,
 ) DiffError!DiffList {
     const want_timeout = dmp.diff_timeout.toNanoseconds() != std.Io.Duration.max.toNanoseconds();
-    var timer: ?std.time.Timer = if (want_timeout) std.time.Timer.start() catch null else null;
-    return dmp.diffInternal(allocator, before, after, check_lines, if (timer) |*t| t else null);
+    var start_ts: ?std.Io.Timestamp = if (want_timeout) .now(dmp.io, .awake) else null;
+    return dmp.diffInternal(allocator, before, after, check_lines, if (start_ts) |*t| t else null);
 }
 
 const DiffList = std.ArrayList(Diff);
@@ -123,7 +125,7 @@ fn diffInternal(
     before: []const u8,
     after: []const u8,
     check_lines: bool,
-    timer: ?*std.time.Timer,
+    start_ts: ?*std.Io.Timestamp,
 ) DiffError!DiffList {
     // Trim off common prefix (speedup).
     const common_prefix_length = std.mem.indexOfDiff(u8, before, after) orelse {
@@ -151,7 +153,7 @@ fn diffInternal(
     trimmed_after = trimmed_after[0 .. trimmed_after.len - common_suffix_length];
 
     // Compute the diff on the middle block.
-    var diffs = try dmp.diffCompute(allocator, trimmed_before, trimmed_after, check_lines, timer);
+    var diffs = try dmp.diffCompute(allocator, trimmed_before, trimmed_after, check_lines, start_ts);
     errdefer deinitDiffList(allocator, &diffs);
 
     // Restore the prefix and suffix.
@@ -215,7 +217,7 @@ fn diffCompute(
     before: []const u8,
     after: []const u8,
     check_lines: bool,
-    timer: ?*std.time.Timer,
+    start_ts: ?*std.Io.Timestamp,
 ) DiffError!DiffList {
     if (before.len == 0) {
         // Just add some text (speedup).
@@ -295,7 +297,7 @@ fn diffCompute(
             half_match.prefix_before,
             half_match.prefix_after,
             check_lines,
-            timer,
+            start_ts,
         );
         errdefer deinitDiffList(allocator, &diffs);
         var diffs_b = try dmp.diffInternal(
@@ -303,7 +305,7 @@ fn diffCompute(
             half_match.suffix_before,
             half_match.suffix_after,
             check_lines,
-            timer,
+            start_ts,
         );
         defer diffs_b.deinit(allocator);
         // we have to deinit regardless, so deinitDiffList would be
@@ -324,10 +326,10 @@ fn diffCompute(
         return diffs;
     }
     if (check_lines and before.len > dmp.diff_check_lines_over and after.len > dmp.diff_check_lines_over) {
-        return dmp.diffLineMode(allocator, before, after, timer);
+        return dmp.diffLineMode(allocator, before, after, start_ts);
     }
 
-    return dmp.diffBisect(allocator, before, after, timer);
+    return dmp.diffBisect(allocator, before, after, start_ts);
 }
 
 const HalfMatchResult = struct {
@@ -498,7 +500,7 @@ fn diffBisect(
     allocator: Allocator,
     before: []const u8,
     after: []const u8,
-    timer: ?*std.time.Timer,
+    start_ts: ?*std.Io.Timestamp,
 ) DiffError!DiffList {
     const before_length: isize = @intCast(before.len);
     const after_length: isize = @intCast(after.len);
@@ -534,10 +536,9 @@ fn diffBisect(
     var d: isize = 0;
     while (d < max_d) : (d += 1) {
         // Bail out if deadline is reached.
-        if (timer) |t| {
+        if (start_ts) |t| {
             std.debug.assert(dmp.diff_timeout.toNanoseconds() != std.Io.Duration.max.toNanoseconds());
-            const passed_time = t.read();
-            if (passed_time > dmp.diff_timeout.toNanoseconds()) break; // Bail out if deadline is reached.
+            if (std.Io.Timestamp.now(dmp.io, .awake).nanoseconds -| t.nanoseconds > dmp.diff_timeout.toNanoseconds()) break; // Bail out if deadline is reached.
         }
 
         // Walk the front path one step.
@@ -573,7 +574,7 @@ fn diffBisect(
                     const x2 = before_length - v2.items[@intCast(k2_offset)];
                     if (x1 >= x2) {
                         // Overlap detected.
-                        return dmp.diffBisectSplit(allocator, before, after, x1, y1, timer);
+                        return dmp.diffBisectSplit(allocator, before, after, x1, y1, start_ts);
                     }
                 }
             }
@@ -615,7 +616,7 @@ fn diffBisect(
                     x2 = before_length - v2.items[@intCast(k2_offset)];
                     if (x1 >= x2) {
                         // Overlap detected.
-                        return dmp.diffBisectSplit(allocator, before, after, x1, y1, timer);
+                        return dmp.diffBisectSplit(allocator, before, after, x1, y1, start_ts);
                     }
                 }
             }
@@ -652,7 +653,7 @@ fn diffBisectSplit(
     text2: []const u8,
     x: isize,
     y: isize,
-    timer: ?*std.time.Timer,
+    start_ts: ?*std.Io.Timestamp,
 ) DiffError!DiffList {
     const text1a = text1[0..@intCast(x)];
     const text2a = text2[0..@intCast(y)];
@@ -660,9 +661,9 @@ fn diffBisectSplit(
     const text2b = text2[@intCast(y)..];
 
     // Compute both diffs serially.
-    var diffs = try dmp.diffInternal(allocator, text1a, text2a, false, timer);
+    var diffs = try dmp.diffInternal(allocator, text1a, text2a, false, start_ts);
     errdefer deinitDiffList(allocator, &diffs);
-    var diffs_b = try dmp.diffInternal(allocator, text1b, text2b, false, timer);
+    var diffs_b = try dmp.diffInternal(allocator, text1b, text2b, false, start_ts);
     // Free the list, but not the contents:
     defer diffs_b.deinit(allocator);
     errdefer {
@@ -686,7 +687,7 @@ fn diffLineMode(
     allocator: Allocator,
     text1_in: []const u8,
     text2_in: []const u8,
-    timer: ?*std.time.Timer,
+    start_ts: ?*std.Io.Timestamp,
 ) DiffError!DiffList {
     // Scan the text on a line-by-line basis first.
     var a = try diffLinesToChars(allocator, text1_in, text2_in);
@@ -696,7 +697,7 @@ fn diffLineMode(
     const line_array = a.line_array;
     var diffs: DiffList = undefined;
     {
-        var char_diffs: DiffList = try dmp.diffInternal(allocator, text1, text2, false, timer);
+        var char_diffs: DiffList = try dmp.diffInternal(allocator, text1, text2, false, start_ts);
         defer deinitDiffList(allocator, &char_diffs);
         // Convert the diff back to original text.
         diffs = try diffCharsToLines(allocator, &char_diffs, line_array.items);
@@ -745,7 +746,7 @@ fn diffLineMode(
                         &.{},
                     );
                     pointer = pointer - count_delete - count_insert;
-                    var sub_diff = try dmp.diffInternal(allocator, text_delete.items, text_insert.items, false, timer);
+                    var sub_diff = try dmp.diffInternal(allocator, text_delete.items, text_insert.items, false, start_ts);
                     {
                         errdefer deinitDiffList(allocator, &sub_diff);
                         try diffs.ensureUnusedCapacity(allocator, sub_diff.items.len);
